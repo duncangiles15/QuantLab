@@ -1,1093 +1,330 @@
-
-import streamlit as st
-import pandas as pd
+"""Quantitative Value Screener: Gray & Carlisle style screen on a Yahoo Finance snapshot."""
 import numpy as np
-import plotly.express as px
+import pandas as pd
 import plotly.graph_objects as go
+import streamlit as st
 
-from pathlib import Path
-from engine import rank_stocks, STRATEGIES, PROFILES
-from backtest import run_backtest
+st.set_page_config(page_title="Quantitative Value Screener", page_icon="◆", layout="wide")
+NAVY, TEAL, GREY = "#14213d", "#1a9988", "#b8c0cc"
+st.markdown(f"""<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+html,body,[class*="css"]{{font-family:'Inter',sans-serif}}
+#MainMenu,footer{{visibility:hidden}} .block-container{{padding-top:1.6rem;max-width:1250px}}
+h1{{color:{NAVY};font-weight:700;letter-spacing:-.8px;margin-bottom:0}}
+.sub{{color:#6b7280;margin:0 0 1.2rem}}
+[data-testid="stMetric"]{{background:#f6f8fb;border-radius:10px;padding:14px 18px;border:1px solid #e5e9f0}}
+[data-testid="stMetricLabel"]{{color:#6b7280}} [data-testid="stMetricValue"]{{color:{NAVY}}}
+.stTabs [data-baseweb="tab"]{{font-weight:600}}
+</style>""", unsafe_allow_html=True)
 
-# ==================================================
-# CONFIGURATION
-# ==================================================
+VALUE = {"EBIT / TEV": "ey", "Free cash flow / TEV": "fcfy", "Earnings yield (NI / Mkt cap)": "ny"}
+QUAL = {"Gross profitability (GP/A)": "gpa", "Avg ROA": "roa_avg", "Avg FCF / Assets": "fcfa_avg",
+        "Piotroski F-score": "f"}
+PRESETS = {  # risk tolerance -> filter defaults
+    "Conservative": dict(zmin=3.0, fmin=7, sta_cut=15, n=30, mincap=5000),
+    "Moderate": dict(zmin=1.8, fmin=6, sta_cut=10, n=25, mincap=2000),
+    "Aggressive": dict(zmin=1.0, fmin=4, sta_cut=5, n=15, mincap=300)}
+PHIL = {"Deep value": 0.8, "Balanced": 0.5, "Quality compounder": 0.2}
 
-st.set_page_config(
-    page_title="QuantLab | Systematic Equity Research",
-    page_icon="QL",
-    layout="wide",
-    initial_sidebar_state="collapsed"
-)
-
-BASE = Path(__file__).resolve().parent.parent
-DATA = BASE / "data"
-RESULTS = BASE / "results"
-
-TEAL = "#2DD4BF"
-BLUE = "#60A5FA"
-MUTED = "#94A3B8"
-
-st.markdown("""
-<style>
-.stApp {background:#10151e; color:#e2e8f0;}
-[data-testid="stHeader"] {background:transparent;}
-.block-container {max-width:1440px; padding:1.5rem 2.5rem 3rem;}
-[data-testid="stVerticalBlock"] {gap:.75rem;}
-[data-testid="stMetric"] {background:#171e29; border:1px solid #293444; border-radius:6px; padding:12px 16px;}
-[data-testid="stMetricValue"] {font-size:1.65rem; color:#f1f5f9; font-variant-numeric:tabular-nums;}
-[data-testid="stMetricLabel"] {color:#a9b6c8;}
-h1 {font-size:1.8rem !important; font-weight:650 !important;}
-h2 {font-size:1.3rem !important;} h3 {font-size:1.08rem !important;}
-h1,h2,h3 {letter-spacing:-.035em;}
-[data-testid="stDataFrame"] {border:1px solid #293444; border-radius:6px; overflow:hidden;}
-[data-testid="stExpander"] {border-color:#293444;}
-[data-testid="stRadio"] [role="radiogroup"] {gap:.6rem; flex-wrap:wrap;}
-.stButton button,.stDownloadButton button {border-radius:5px; font-weight:500;}
-.ql-brand {font-size:1.65rem; font-weight:750; letter-spacing:-.06em; color:#f1f5f9;}
-.ql-brand span {color:#2dd4bf;}
-.ql-meta {font-size:.72rem; color:#a9b6c8; letter-spacing:.04em; text-transform:uppercase;}
-.ql-rule {border-top:1px solid #293444; margin:.25rem 0 1rem;}
-@media(max-width:700px){.block-container{padding:1rem;}}
-</style>
-""", unsafe_allow_html=True)
-
-
-# ==================================================
-# DATA LOADING
-# ==================================================
 
 @st.cache_data
-def load_data():
-    latest = pd.read_parquet(
-        DATA / "latest_snapshot.parquet"
-    )
-
-    history = pd.read_parquet(
-        DATA / "valuation_history.parquet"
-    )
-
-    prices = pd.read_parquet(
-        DATA / "adjusted_prices.parquet"
-    )
-
-    prices.index = pd.to_datetime(prices.index)
-
-    financials = pd.read_parquet(
-        DATA / "fundamental_factors.parquet"
-    )
-
-    performance = pd.read_csv(
-        RESULTS / "strategy_performance.csv"
-    )
-
-    return latest, history, prices, financials, performance
+def load():
+    try:
+        return pd.read_csv("data/universe.csv")
+    except FileNotFoundError:
+        return None
 
 
-latest, history, prices, financials, performance = load_data()
-
-latest_date = pd.Timestamp(
-    latest["valuation_date"].max()
-).date()
-
-
-# ==================================================
-# DISPLAY HELPERS
-# ==================================================
-
-def pct(x):
-    return f"{x:.2%}" if pd.notna(x) else "N/A"
-
-
-def number(x):
-    return f"{x:.2f}" if pd.notna(x) else "N/A"
-
-
-def money(x):
-    if pd.isna(x):
-        return "N/A"
-    if abs(x) >= 1e9:
-        return f"${x/1e9:,.2f}B"
-    if abs(x) >= 1e6:
-        return f"${x/1e6:,.2f}M"
-    return f"${x:,.0f}"
+@st.cache_data
+def metrics(d):
+    d = d.sort_values(["ticker", "fiscal_year"]).copy()
+    ta = d.total_assets
+    d["tev"] = d.mktcap + d.total_debt - d.cash
+    d["ey"], d["fcfy"] = d.ebit / d.tev, (d.cfo - d.capex) / d.tev
+    d["ny"], d["gpa"] = d.net_income / d.mktcap, (d.revenue - d.cogs) / ta
+    d["roa"], d["fcfa"] = d.net_income / ta, (d.cfo - d.capex) / ta
+    g = d.groupby("ticker")
+    d["roa_avg"] = g.roa.transform(lambda s: s.rolling(4, min_periods=2).mean())
+    d["fcfa_avg"] = g.fcfa.transform(lambda s: s.rolling(4, min_periods=2).mean())
+    d["sta"] = (d.net_income - d.cfo) / ta
+    d["z"] = (1.2 * (d.current_assets - d.current_liabilities) / ta + 1.4 * d.retained_earnings / ta
+              + 3.3 * d.ebit / ta + 0.6 * d.mktcap / d.total_liabilities + d.revenue / ta)
+    d["lev"], d["cr"] = d.total_debt / ta, d.current_assets / d.current_liabilities
+    d["gm"], d["at"] = (d.revenue - d.cogs) / d.revenue, d.revenue / ta
+    g = d.groupby("ticker")
+    p = lambda c: g[c].shift(1)
+    f = ((d.roa > 0).astype(int) + (d.cfo > 0) + (d.roa > p("roa")) + (d.cfo > d.net_income)
+         + (d.lev < p("lev")) + (d.cr > p("cr")) + (d.shares <= p("shares"))
+         + (d.gm > p("gm")) + (d.at > p("at")))
+    d["f"] = f.where(p("shares").notna())
+    return d.replace([np.inf, -np.inf], np.nan)
 
 
-def chart_style(fig, height=400):
-    fig.update_layout(
-        template="plotly_dark",
-        paper_bgcolor="#10151e",
-        plot_bgcolor="#10151e",
-        font=dict(color="#CBD5E1"),
-        height=height,
-        margin=dict(l=12, r=12, t=18, b=25),
-        legend=dict(orientation="h", y=1.08, x=0),
-        hovermode="x unified"
-    )
+def screen(d, c):
+    """One fiscal-year cohort -> (ranked picks, funnel steps)."""
+    steps = [("Universe", len(d))]
+    d = d[(d.mktcap >= c["mincap"]) & d.sector.isin(c["sectors"])]
+    steps.append(("Size & sector", len(d)))
+    d = d.dropna(subset=[c["val"], "sta", "z", "f"])
+    d = d[d[c["val"]] > 0]
+    steps.append(("Positive earnings", len(d)))
+    d = d[d.sta <= d.sta.quantile(1 - c["sta_cut"] / 100)] if len(d) else d
+    steps.append(("Accrual check", len(d)))
+    d = d[d.z >= c["zmin"]]
+    steps.append(("Distress check", len(d)))
+    d = d[d.f >= c["fmin"]].copy()
+    steps.append(("Strength check", len(d)))
+    if d.empty:
+        return d, steps
+    rk = lambda col: d[col].rank(pct=True)
+    d["value"] = rk(c["val"])
+    d["quality"] = pd.concat([rk(q) for q in c["qual"]], axis=1).mean(axis=1) if c["qual"] else 0.5
+    d["score"] = c["w"] * d.value + (1 - c["w"]) * d.quality
+    return d.sort_values("score", ascending=False), steps
 
-    fig.update_xaxes(gridcolor="#1E293B")
-    fig.update_yaxes(gridcolor="#1E293B")
 
+def backtest(d, c):
+    rows = []
+    for y, yr in d.groupby("fiscal_year"):
+        yr = yr.dropna(subset=["fwd_return", "bench_fwd"])
+        picks, _ = screen(yr, c)
+        if len(picks) >= 5:
+            rows.append((y, picks.head(c["n"]).fwd_return.mean(), yr.bench_fwd.mean(), yr.fwd_return.mean()))
+    return pd.DataFrame(rows, columns=["Fiscal year", "Strategy", "S&P 500 (SPY)", "Universe (equal-wt)"]).set_index("Fiscal year")
+
+
+
+@st.cache_data(show_spinner="Running robustness grid...")
+def robust(_d, c, ws, ns):
+    out = np.full((len(ns), len(ws)), np.nan)
+    for i, n_ in enumerate(ns):
+        for j, w_ in enumerate(ws):
+            b = backtest(_d, {**c, "w": w_, "n": n_})
+            if len(b):
+                out[i, j] = (b.Strategy - b["S&P 500 (SPY)"]).mean() * 100
+    return out
+
+
+def style(fig, h=360):
+    fig.update_layout(template="plotly_white", height=h, margin=dict(l=0, r=0, t=40, b=0),
+                      font=dict(family="Inter"), title_font=dict(size=15, color=NAVY),
+                      legend=dict(orientation="h", y=-0.15))
     return fig
 
 
-STRATEGY_GUIDE = {
-    "Quantitative Value": "Screens for financial distress and high accruals, selects the cheapest companies by EBIT/TEV, then ranks them by quality.",
-    "Pure Value": "Prioritizes operating earnings relative to enterprise value. Higher positive yields indicate cheaper valuations.",
-    "Magic Formula": "Combines enterprise earnings yield with an approximate return on capital to seek inexpensive, productive businesses.",
-    "Quality": "Prioritizes profitability and cash generation relative to assets, rather than cheapness.",
-    "Equity Value": "Combines earnings yield, free cash flow yield and book-to-market to identify inexpensive equity.",
-    "Custom": "Combines relative value, quality and financial safety scores using your chosen weights."
-}
-WEIGHT_HELP = {
-    "Value weight": "Emphasizes inexpensive shares relative to earnings, cash flow and book equity.",
-    "Quality weight": "Emphasizes profitability and cash generation relative to assets.",
-    "Safety weight": "Emphasizes financial strength, lower liabilities and lower accruals. This is not a measure of share-price volatility."
-}
-
-def metric_guide():
-    with st.expander("How to read these results"):
-        st.markdown("""
-- **Market cap:** Estimated market value of the company's equity, in USD millions.
-- **EBIT/TEV:** Operating earnings divided by estimated enterprise value. Higher positive yields generally indicate cheaper businesses.
-- **ROA:** Net income divided by average assets. Higher values generally indicate more profitable use of assets.
-- **Score:** Relative strategy ranking on a 0–100 scale, not a probability or expected return. Scores across different strategies are not directly comparable.
-- **Eligible:** Companies satisfying the selected strategy and filters. Missing data can exclude a company.
-""")
-
-def show_rankings(ranked, limit=10):
-    fields = {"rank":"Rank", "ticker":"Ticker", "company":"Company", "market_cap":"Market cap ($M)", "ebit_tev":"EBIT/TEV (%)", "roa":"ROA (%)", "score":"Score"}
-    table = ranked.head(limit)[list(fields)].rename(columns=fields).copy()
-    table["Market cap ($M)"] /= 1e6
-    for col in ["EBIT/TEV (%)", "ROA (%)"]:
-        table[col] *= 100
-    table["EBIT/TEV (%)"] = table["EBIT/TEV (%)"].map(lambda v: f"{v:.1f}%" if pd.notna(v) else "N/A")
-    st.dataframe(table, hide_index=True, use_container_width=True,
-        height=min(650, 38+35*len(table)), column_config={
-            "Market cap ($M)":st.column_config.NumberColumn(format="%.0f"),
-            "EBIT/TEV (%)":st.column_config.TextColumn(help="Operating earnings / enterprise value. N/A indicates unavailable inputs."),
-            "ROA (%)":st.column_config.NumberColumn(format="%.1f%%"),
-            "Score":st.column_config.NumberColumn(format="%.1f")})
-
-
-def show_funnel(funnel):
-
-    data = pd.DataFrame(
-        list(funnel.items()),
-        columns=["Stage", "Companies"]
-    )
-
-    fig = go.Figure(go.Funnel(
-        y=data["Stage"],
-        x=data["Companies"],
-        marker=dict(color=TEAL),
-        textinfo="value+percent initial"
-    ))
-
-    st.plotly_chart(
-        chart_style(fig, 380),
-        use_container_width=True
-    )
-
-
-def show_performance_table(df):
-
-    cols = [
-        "Strategy",
-        "CAGR",
-        "Total return",
-        "Annualized volatility",
-        "Sharpe ratio",
-        "Sortino ratio",
-        "Maximum drawdown",
-        "Final portfolio value"
-    ]
-
-    table = df[cols].copy()
-
-    for col in [
-        "CAGR",
-        "Total return",
-        "Annualized volatility",
-        "Maximum drawdown"
-    ]:
-        table[col] = table[col].map(pct)
-
-    for col in ["Sharpe ratio", "Sortino ratio"]:
-        table[col] = table[col].map(number)
-
-    table["Final portfolio value"] = (
-        table["Final portfolio value"]
-        .map(lambda x: f"${x:,.0f}")
-    )
-
-    st.dataframe(
-        table,
-        hide_index=True,
-        use_container_width=True
-    )
-
-
-# ==================================================
-# SIDEBAR
-# ==================================================
-
-brand, status = st.columns([3,2])
-with brand:
-    st.markdown('<div class="ql-brand">Quant<span>Lab</span></div><div class="ql-meta">Systematic equity research</div>', unsafe_allow_html=True)
-with status:
-    st.caption(f"DATA AS OF {latest_date:%d %b %Y}  |  {len(latest):,} companies · USD")
-page = st.radio("Workspace", ["Stock Screener", "Strategy Performance", "Equity Research", "Backtesting Lab", "Methodology"], horizontal=True, label_visibility="collapsed", key="ql_navigation")
-st.markdown('<div class="ql-rule"></div>', unsafe_allow_html=True)
-
-
-# ==================================================
-# PAGE 1 — OVERVIEW
-# ==================================================
-
-if page == "Strategy Performance":
-    st.title("Strategy performance")
-    st.caption(f"Systematic equity research · Snapshot {latest_date} · Historical data, not live quotes")
-    strategy = st.selectbox("Research strategy", STRATEGIES, key="overview_strategy")
-    ranked, funnel = rank_stocks(latest, strategy=strategy)
-    a, b, c, d = st.columns(4)
-    a.metric("Companies covered", f"{len(latest):,}")
-    b.metric("Eligible candidates", len(ranked))
-    c.metric("Historical snapshots", history["valuation_date"].nunique())
-    d.metric("Strategies", len(STRATEGIES))
-    st.subheader("Top 10 research candidates")
-    st.caption("Ranked by the selected strategy using its default settings. Scores are relative, not forecasts.")
-    show_rankings(ranked, 10)
-    st.subheader("Historical performance")
-    file = RESULTS / f"{strategy.lower().replace(' ', '_')}_equity.parquet"
-    if file.exists():
-        curve = pd.read_parquet(file)
-        a, b, c = st.columns(3)
-        a.metric("Strategy total return", pct(curve.Portfolio.iloc[-1]/curve.Portfolio.iloc[0]-1))
-        b.metric("SPY total return", pct(curve.Benchmark.iloc[-1]/curve.Benchmark.iloc[0]-1))
-        c.metric("Strategy drawdown", pct((curve.Portfolio/curve.Portfolio.cummax()-1).min()))
-        fig = go.Figure()
-        for field, name, color in [("Portfolio", strategy, TEAL), ("Benchmark", "SPY", MUTED)]:
-            fig.add_trace(go.Scatter(x=curve.index, y=curve[field], name=name, line=dict(color=color,width=2)))
-        fig.update_yaxes(title="Portfolio value ($)", tickprefix="$")
-        st.plotly_chart(chart_style(fig, 350), use_container_width=True)
-    st.caption("Default simulation: $100,000 initial capital, 30 holdings, annual rebalancing, 10 bps trading cost. Survivorship bias and incomplete data limit interpretation.")
-    with st.expander("Compare all strategies"):
-        show_performance_table(performance)
-
-elif page == "Stock Screener":
-    st.title("Equity screener")
-    st.caption("Explore and rank companies using configurable fundamental investment rules.")
-    dates = sorted(pd.to_datetime(history["valuation_date"]).dt.date.unique())
-    left, right = st.columns([1, 3.3], gap="medium")
-    with left, st.container(border=True):
-        st.markdown("#### Screen settings")
-        strategy = st.selectbox("Strategy", STRATEGIES, index=STRATEGIES.index("Custom"), help="Choose the rules used to rank companies.")
-        with st.expander("About this strategy"):
-            st.caption(STRATEGY_GUIDE[strategy])
-        selected = st.select_slider("Valuation snapshot", options=dates, value=dates[-1], help="Choose a historical valuation date. Financial statements are selected using filing dates; this is not live market data.")
-        weights = (40, 35, 25)
-        if strategy == "Custom":
-            profile = st.selectbox("Investment profile", ["Custom"] + list(PROFILES), help="Choose preset weights or adjust your own.")
-            if profile == "Custom":
-                weights = tuple(st.slider(label, 0, 100, default, 5, help=WEIGHT_HELP[label]) for label, default in zip(["Value weight", "Quality weight", "Safety weight"], weights))
-            else:
-                weights = PROFILES[profile]
-            if not sum(weights):
-                st.warning("Choose at least one positive weight.")
-                st.stop()
-            st.caption("Effective weights: " + " / ".join(f"{w/sum(weights):.0%}" for w in weights))
-        min_cap = st.slider("Minimum market cap ($M)", 0, 10000, 100, 100, help="Exclude companies below this estimated equity market value in USD millions.")
-        coverage = st.slider("Minimum factor coverage (%)", 0, 100, 0, 5, help="Require this percentage of the 12 composite factors to be available. Applied after ranking, so original ranks are preserved.")
-        limit = st.slider("Candidates displayed", 5, 100, 10, 5, help="Changes how many ranked companies are shown, not how scores are calculated.")
-        cheap_fraction = st.slider("Cheapest cohort (%)", 5, 100, 30, 5, help="Keep this percentage of the cheapest eligible companies by EBIT/TEV before ranking by quality.")/100 if strategy == "Quantitative Value" else .30
-        filters = {}
-        with st.expander("Additional financial filters"):
-            if st.checkbox("Minimum Altman Z''", help="Accounting-based financial distress indicator. Higher is generally stronger; industry limitations apply."):
-                filters["min_altman"] = st.slider("Z'' threshold", -2.0, 6.0, 1.1, .1)
-            if st.checkbox("Minimum earnings yield", help="Net income divided by market capitalization. Higher positive values indicate cheaper equity relative to earnings."):
-                filters["min_earnings_yield"] = st.slider("Earnings yield (%)", -10, 30, 5)/100
-            if st.checkbox("Minimum ROA", help="Net income divided by average assets; a measure of profitability."):
-                filters["min_roa"] = st.slider("ROA (%)", -10, 30, 5)/100
-            if st.checkbox("Maximum Sloan accruals", help="Net income minus operating cash flow, divided by average assets. High positive accruals can indicate weaker earnings quality."):
-                filters["max_accruals"] = st.slider("Accruals (%)", -20, 30, 5)/100
-            if st.checkbox("Minimum Piotroski F-score", help="Approximate nine-signal accounting strength score. Higher is generally stronger; incomplete observations may be excluded."):
-                filters["min_fscore"] = st.slider("F-score", 0, 9, 5)
-            filters["exclude_suspect"] = st.checkbox("Exclude extreme valuations", value=True, help="Removes unusually extreme ratios that may reflect unreliable accounting or valuation estimates.")
-        st.caption("Results refresh automatically when a control changes.")
-    snapshot = latest if selected == latest_date else history.loc[pd.to_datetime(history["valuation_date"]).dt.date == selected]
-    ranked, funnel = rank_stocks(snapshot, strategy=strategy, weights=weights, min_market_cap=min_cap*1e6, cheap_fraction=cheap_fraction, **filters)
-    ranked = ranked.loc[ranked["factor_coverage"] >= coverage].copy()
-    with right:
-        a,b,c = st.columns(3)
-        a.metric("Universe", f"{len(snapshot):,}")
-        b.metric("Eligible", f"{len(ranked):,}")
-        c.metric("Median EBIT/TEV", pct(ranked["ebit_tev"].median()))
-        st.markdown(f"### Top {min(limit,len(ranked))} candidates")
-        st.caption(f"{strategy} · {selected} · Coverage filter preserves original strategy ranks")
-        if ranked.empty:
-            st.info("No candidates match these settings. Relax the filters.")
-        else:
-            show_rankings(ranked, limit)
-            metric_guide()
-            st.download_button("Export rankings (CSV)", ranked.to_csv(index=False), "quantlab_rankings.csv", "text/csv")
-            st.divider()
-            st.markdown("### Company spotlight")
-            ticker = st.selectbox("Inspect a ranked company", ranked.head(limit)["ticker"].tolist(), format_func=lambda t: f"{t} — {ranked.loc[ranked.ticker == t, 'company'].iloc[0]}")
-            row = ranked.loc[ranked.ticker == ticker].iloc[0]
-            a,b,c = st.columns(3)
-            a.metric("Strategy rank", int(row["rank"]))
-            b.metric("EBIT/TEV", pct(row["ebit_tev"]))
-            c.metric("ROA", pct(row["roa"]))
-            scores = pd.DataFrame({"Factor":["Value", "Quality", "Safety"], "Score":[row.get(k,np.nan) for k in ["value_score","quality_score","safety_score"]]})
-            st.dataframe(scores, hide_index=True, use_container_width=True, column_config={"Score":st.column_config.ProgressColumn(min_value=0,max_value=100,format="%.1f")})
-            st.caption("Relative factor scores, not expected returns.")
-            available = scores.dropna(subset=["Score"])
-            if not available.empty:
-                strongest = available.loc[available["Score"].idxmax()]
-                st.write(f"**Factor profile:** {strongest['Factor']} is the strongest available composite dimension ({strongest['Score']:.1f}/100).")
-            st.caption(STRATEGY_GUIDE[strategy] + " The strongest composite dimension is descriptive and may not drive the selected strategy rank.")
-        with st.expander("Screening audit"):
-            st.dataframe(pd.DataFrame(list(funnel.items())+[("After coverage filter",len(ranked))],columns=["Stage","Companies"]),hide_index=True,use_container_width=True)
-        st.caption("Historical research data · SEC EDGAR / Yahoo Finance · Educational use")
-
-
-elif page == "Equity Research":
-
-    st.title("Equity Research")
-
-    companies = latest.set_index("ticker")["company"]
-
-    ticker = st.selectbox(
-        "Search Company",
-        sorted(companies.index.unique()),
-        format_func=lambda x: f"{x} — {companies.loc[x]}"
-    )
-
-    row = latest[
-        latest["ticker"] == ticker
-    ].iloc[0]
-
-    st.header(f"{ticker} | {row['company']}")
-
-    st.caption(
-        f"Fiscal year-end: {row['fiscal_end'].date()} | "
-        f"Filed: {row['filing_date'].date()}"
-    )
-
-    a, b, c, d = st.columns(4)
-
-    a.metric("Market Capitalization", money(row["market_cap"]))
-    b.metric("EBIT/TEV", pct(row["ebit_tev"]))
-    c.metric("Return on Assets", pct(row["roa"]))
-    d.metric("P/E Ratio", number(row["pe_ratio"]))
-
-    if ticker in prices.columns:
-
-        period = st.radio(
-            "Price History",
-            ["1 Year", "3 Years", "5 Years", "All"],
-            index=2,
-            horizontal=True
-        )
-
-        price = prices[ticker].dropna()
-
-        if period != "All" and not price.empty:
-
-            years = int(period.split()[0])
-
-            price = price.loc[
-                price.index.max()
-                - pd.DateOffset(years=years):
-            ]
-
-        fig = go.Figure(go.Scatter(
-            x=price.index,
-            y=price,
-            mode="lines",
-            line=dict(color=TEAL, width=2),
-            fill="tozeroy",
-            fillcolor="rgba(45,212,191,0.08)"
-        ))
-
-        fig.update_yaxes(title="Adjusted Price ($)")
-
-        st.plotly_chart(
-            chart_style(fig),
-            use_container_width=True
-        )
-
-    st.subheader("Fundamental Analysis")
-    metric_guide()
-    st.caption("Valuation measures price relative to fundamentals; profitability measures business performance; safety measures accounting-based financial strength. N/A means unavailable, not zero.")
-
-    groups = {
-        "Valuation": {
-            "EBIT/TEV": ("ebit_tev", pct),
-            "Earnings Yield": ("earnings_yield", pct),
-            "FCF Yield": ("fcf_yield", pct),
-            "EV/EBITDA": ("ev_ebitda", number),
-            "P/E": ("pe_ratio", number),
-            "P/B": ("pb_ratio", number)
-        },
-        "Profitability": {
-            "ROA": ("roa", pct),
-            "ROE": ("roe", pct),
-            "ROIC": ("roic", pct),
-            "Gross Profitability": ("gross_profitability", pct),
-            "Operating Margin": ("operating_margin", pct),
-            "FCF / Assets": ("fcf_assets", pct)
-        },
-        "Financial Safety": {
-            "Altman Z''": ("altman_z_double_prime", number),
-            "Piotroski F-score": ("piotroski_fscore", number),
-            "Debt / Assets": ("debt_assets", pct),
-            "Current Ratio": ("current_ratio", number),
-            "Sloan Accruals": ("sloan_accruals", pct),
-            "SNOA Proxy": ("snoa_proxy", pct)
-        }
-    }
-
-    columns = st.columns(3)
-
-    for col, (group, metrics) in zip(
-        columns, groups.items()
-    ):
-
-        with col:
-
-            st.markdown(f"**{group}**")
-
-            table = pd.DataFrame([
-                {
-                    "Metric": label,
-                    "Value": formatter(
-                        row.get(field, np.nan)
-                    )
-                }
-                for label, (field, formatter)
-                in metrics.items()
-            ])
-
-            st.dataframe(
-                table,
-                hide_index=True,
-                use_container_width=True
-            )
-
-    st.subheader("Historical Financial Statements")
-
-    annual = financials[
-        financials["ticker"] == ticker
-    ].sort_values("fiscal_end")
-
-    left, right = st.columns(2)
-
-    with left:
-
-        fig = go.Figure()
-
-        for field, name in [
-            ("revenue", "Revenue"),
-            ("ebit", "Operating Income"),
-            ("net_income", "Net Income")
-        ]:
-
-            fig.add_trace(go.Bar(
-                x=annual["fiscal_end"],
-                y=annual[field] / 1e6,
-                name=name
-            ))
-
-        fig.update_layout(barmode="group")
-        fig.update_yaxes(title="$ Millions")
-
-        st.plotly_chart(
-            chart_style(fig),
-            use_container_width=True
-        )
-
-    with right:
-
-        fig = go.Figure()
-
-        for field, name in [
-            ("roa", "ROA"),
-            ("gross_profitability", "Gross Profitability"),
-            ("operating_margin", "Operating Margin")
-        ]:
-
-            fig.add_trace(go.Scatter(
-                x=annual["fiscal_end"],
-                y=annual[field] * 100,
-                name=name
-            ))
-
-        fig.update_yaxes(ticksuffix="%")
-
-        st.plotly_chart(
-            chart_style(fig),
-            use_container_width=True
-        )
-
-    st.subheader("Strategy Selection Diagnostics")
-
-    diagnostics = []
-
-    for strategy in STRATEGIES:
-
-        ranked, _ = rank_stocks(
-            latest,
-            strategy=strategy
-        )
-
-        match = ranked[
-            ranked["ticker"] == ticker
-        ]
-
-        diagnostics.append({
-            "Strategy": strategy,
-            "Eligible": not match.empty,
-            "Rank": (
-                int(match.iloc[0]["rank"])
-                if not match.empty else None
-            ),
-            "Universe": len(ranked),
-            "Top 30": (
-                not match.empty
-                and match.iloc[0]["rank"] <= 30
-            )
-        })
-
-    st.dataframe(
-        pd.DataFrame(diagnostics),
-        hide_index=True,
-        use_container_width=True
-    )
-
-    with st.expander("Accounting Data Provenance"):
-
-        st.write(
-            "Share count source:",
-            row.get("shares_source", "Unavailable")
-        )
-
-        st.write(
-            "Debt source:",
-            row.get("debt_source", "Unavailable")
-        )
-
-        st.write(
-            "Statement age:",
-            row.get("statement_age_days", "Unavailable"),
-            "days"
-        )
-
-        st.caption(
-            "Missing values are displayed as N/A. "
-            "Historical market capitalization and enterprise "
-            "value are estimates."
-        )
-
-
-# ==================================================
-# PAGE 4 — BACKTESTING LAB
-# ==================================================
-
-elif page == "Backtesting Lab":
-
-    st.title("Backtesting Lab")
-
-    st.caption(
-        "Simulate historical portfolio construction "
-        "using filing-date-aware financial data."
-    )
-
-    with st.form("backtest_settings"):
-
-        a, b, c = st.columns(3)
-
-        with a:
-
-            strategy = st.selectbox(
-                "Strategy", STRATEGIES
-            )
-
-            start = st.date_input(
-                "Start Date",
-                value=pd.Timestamp("2021-12-01").date(),
-                min_value=pd.Timestamp("2016-01-01").date(),
-                max_value=latest_date
-            )
-
-            end = st.date_input(
-                "End Date",
-                value=latest_date,
-                max_value=latest_date
-            )
-
-        with b:
-
-            capital = st.number_input(
-                "Initial Capital ($)",
-                min_value=1000,
-                value=100000,
-                step=10000
-            )
-
-            size = st.slider(
-                "Portfolio Holdings", 5, 100, 30
-            )
-
-            frequency = st.selectbox(
-                "Rebalance Frequency",
-                ["Annually", "Semiannually",
-                 "Quarterly", "Monthly"]
-            )
-
-        with c:
-
-            cost = st.number_input(
-                "Transaction Cost (bps)",
-                min_value=0,
-                max_value=500,
-                value=10
-            )
-
-            min_cap = st.number_input(
-                "Minimum Market Cap ($M)",
-                min_value=0,
-                value=100
-            )
-
-            cheap = st.slider(
-                "QV Cheapest Cohort (%)",
-                10, 100, 30
-            )
-
-        st.caption("Weights below apply only to the Custom strategy.")
-
-        a, b, c = st.columns(3)
-
-        v = a.slider("Value Weight", 0, 100, 40)
-        q = b.slider("Quality Weight", 0, 100, 35)
-        s = c.slider("Safety Weight", 0, 100, 25)
-
-        submitted = st.form_submit_button(
-            "Run Backtest",
-            use_container_width=True
-        )
-
-    if submitted:
-
-        st.session_state.pop("backtest_result", None)
-
-        if start >= end:
-
-            st.error("Start date must precede end date.")
-
-        elif strategy == "Custom" and v + q + s == 0:
-
-            st.error("Custom weights must be positive.")
-
-        else:
-
-            months = {
-                "Annually": 12,
-                "Semiannually": 6,
-                "Quarterly": 3,
-                "Monthly": 1
-            }[frequency]
-
-            with st.spinner("Simulating historical portfolio..."):
-
-                try:
-
-                    result = run_backtest(
-                        history,
-                        prices,
-                        strategy=strategy,
-                        start_date=start,
-                        end_date=end,
-                        portfolio_size=size,
-                        initial_capital=capital,
-                        rebalance_months=months,
-                        transaction_cost=cost / 10000,
-                        weights=(v, q, s),
-                        min_market_cap=min_cap * 1e6,
-                        cheap_fraction=cheap / 100
-                    )
-
-                    st.session_state["backtest_result"] = result
-
-                except Exception as exc:
-
-                    st.error(str(exc))
-
-    if "backtest_result" in st.session_state:
-
-        result = st.session_state["backtest_result"]
-
-        m = result["metrics"]
-        bm = result["benchmark_metrics"]
-
-        st.subheader(
-            f"Simulation Results | {result['strategy']}"
-        )
-
-        a, b, c, d = st.columns(4)
-
-        a.metric(
-            "CAGR",
-            pct(m["CAGR"]),
-            f"{(m['CAGR']-bm['CAGR'])*100:+.2f} pp vs SPY"
-        )
-
-        b.metric(
-            "Final Portfolio Value",
-            f"${m['Final portfolio value']:,.0f}"
-        )
-
-        c.metric(
-            "Sharpe Ratio",
-            number(m["Sharpe ratio"])
-        )
-
-        d.metric(
-            "Maximum Drawdown",
-            pct(m["Maximum drawdown"])
-        )
-
-        equity = result["equity"]
-
-        fig = go.Figure()
-
-        for col, color in [
-            ("Portfolio", TEAL),
-            ("Benchmark", BLUE)
-        ]:
-
-            fig.add_trace(go.Scatter(
-                x=equity.index,
-                y=equity[col],
-                name=col,
-                line=dict(color=color, width=2)
-            ))
-
-        fig.update_yaxes(title="Portfolio Value ($)")
-
-        st.plotly_chart(
-            chart_style(fig, 460),
-            use_container_width=True
-        )
-
-        left, right = st.columns(2)
-
-        with left:
-
-            st.subheader("Drawdown")
-
-            dd = result["drawdowns"]
-
-            fig = go.Figure()
-
-            for col, color in [
-                ("Portfolio", TEAL),
-                ("Benchmark", BLUE)
-            ]:
-
-                fig.add_trace(go.Scatter(
-                    x=dd.index,
-                    y=dd[col] * 100,
-                    name=col,
-                    line=dict(color=color)
-                ))
-
-            fig.update_yaxes(ticksuffix="%")
-
-            st.plotly_chart(
-                chart_style(fig),
-                use_container_width=True
-            )
-
-        with right:
-
-            st.subheader("Annual Returns")
-
-            annual = result["annual_returns"]
-
-            fig = go.Figure()
-
-            for col, color in [
-                ("Portfolio", TEAL),
-                ("Benchmark", BLUE)
-            ]:
-
-                fig.add_trace(go.Bar(
-                    x=annual.index.astype(str),
-                    y=annual[col] * 100,
-                    name=col,
-                    marker_color=color
-                ))
-
-            fig.update_layout(barmode="group")
-            fig.update_yaxes(ticksuffix="%")
-
-            st.plotly_chart(
-                chart_style(fig),
-                use_container_width=True
-            )
-
-        st.subheader("Performance Statistics")
-        with st.expander("Understanding backtest metrics"):
-            st.markdown("""
-- **CAGR:** Annualized compounded portfolio growth.
-- **Sharpe ratio:** Excess return relative to total return volatility; higher is generally better.
-- **Sortino ratio:** Excess return relative to downside volatility.
-- **Maximum drawdown:** Largest peak-to-trough loss during the simulation.
-- **SPY:** Adjusted-price benchmark representing the S&P 500 ETF; not a risk-free investment.
-- **Turnover:** Gross traded value relative to portfolio value; higher turnover can increase costs.
-""")
-
-        comparison = pd.DataFrame({
-            "Portfolio": m,
-            "SPY": bm
-        })
-
-        percentage_metrics = {
-            "Total return",
-            "CAGR",
-            "Annualized volatility",
-            "Maximum drawdown",
-            "Alpha",
-            "Average turnover",
-            "Positive trading days"
-        }
-
-        formatted = comparison.copy().astype(object)
-
-        for metric in comparison.index:
-
-            for col in comparison.columns:
-
-                value = comparison.loc[metric, col]
-
-                if pd.isna(value):
-                    formatted.loc[metric, col] = "—"
-
-                elif metric in percentage_metrics:
-                    formatted.loc[metric, col] = pct(value)
-
-                elif metric in {
-                    "Final portfolio value",
-                    "Total transaction costs"
-                }:
-                    formatted.loc[metric, col] = f"${value:,.2f}"
-
-                else:
-                    formatted.loc[metric, col] = number(value)
-
-        st.dataframe(
-            formatted,
-            use_container_width=True
-        )
-
-        with st.expander("Rebalancing History"):
-
-            st.dataframe(
-                result["trades"],
-                hide_index=True,
-                use_container_width=True
-            )
-
-        with st.expander("Historical Portfolio Holdings"):
-
-            st.dataframe(
-                result["holdings"],
-                hide_index=True,
-                use_container_width=True
-            )
-
-            st.download_button(
-                "Download Holdings",
-                result["holdings"].to_csv(index=False),
-                "quantlab_holdings.csv",
-                "text/csv"
-            )
-
-        st.warning(
-            "Simulated results are subject to survivorship "
-            "bias and incomplete accounting and delisting data. "
-            "Partial calendar years are not full-year returns."
-        )
-
+# ---------------- load ----------------
+raw = load()
+st.title("Quantitative Value Screener")
+if raw is None:
+    st.error("data/universe.csv not found. Run build_data.py first (see README / Colab cells).")
+    st.stop()
+data = metrics(raw)
+st.markdown(f"<p class='sub'>{data.ticker.nunique():,} US stocks · Yahoo Finance snapshot taken {data.asof.iloc[0]} · "
+            "framework from <i>Quantitative Value</i> (Gray &amp; Carlisle)</p>", unsafe_allow_html=True)
+
+ALL = sorted(data.sector.dropna().unique())
+D = dict(zmin=1.8, fmin=6, sta_cut=10, n=25, mincap=2000, w=0.5, sectors=ALL, val=list(VALUE)[0], qual=list(QUAL))
+for k, v in D.items():
+    st.session_state.setdefault(k, v)
+
+
+def apply_profile():
+    s = st.session_state
+    s.update(PRESETS[s.risk])
+    s.w = PHIL[s.phil]
+    t = s.get("story", "").lower()
+    notes = []
+    if any(k in t for k in ["safe", "preserve", "retire", "lose money", "capital", "protect"]):
+        s.update(PRESETS["Conservative"]); notes.append("Capital-preservation language: switched to conservative guardrails.")
+    if any(k in t for k in ["growth", "aggressive", "outperform", "high return"]):
+        s.update(PRESETS["Aggressive"]); notes.append("Return-seeking language: loosened guardrails, smaller portfolio.")
+    if any(k in t for k in ["cheap", "bargain", "undervalued", "discount"]):
+        s.w = 0.8; notes.append("Mentions cheapness: weighting value 80%.")
+    if any(k in t for k in ["quality", "moat", "durable", "compounder", "stable"]):
+        s.w = 0.2; notes.append("Mentions quality: weighting quality 80%.")
+    s.notes = notes or ["Profile applied from your selections."]
+
+
+# ---------------- sidebar filters ----------------
+with st.sidebar:
+    st.subheader("Screen controls")
+    st.caption("Change anything; every table and chart updates.")
+    year = st.select_slider("Fiscal year", sorted(data.fiscal_year.unique()), value=int(data.fiscal_year.max()))
+    st.multiselect("Sectors", ALL, key="sectors")
+    st.number_input("Min market cap ($M)", 0, 200000, key="mincap", step=250)
+    st.markdown("**Safety filters**")
+    st.slider("Exclude worst accruals (%)", 0, 30, key="sta_cut")
+    st.slider("Min Altman Z", 0.0, 4.0, key="zmin", step=0.1)
+    st.slider("Min Piotroski F", 0, 9, key="fmin")
+    st.markdown("**Ranking**")
+    st.selectbox("Value metric", list(VALUE), key="val")
+    st.multiselect("Quality metrics", list(QUAL), key="qual")
+    st.slider("Weight: value vs quality", 0.0, 1.0, key="w", step=0.05, help="1 = all value, 0 = all quality")
+    st.slider("Portfolio size", 5, 50, key="n")
+
+s = st.session_state
+cfg = dict(mincap=s.mincap, sectors=s.sectors, sta_cut=s.sta_cut, zmin=s.zmin, fmin=s.fmin, w=s.w, n=s.n,
+           val=VALUE[s.val], qual=[QUAL[q] for q in s.qual])
+
+t0, t1, tx, t2, t3 = st.tabs(["Investor profile", "Screener", "Stock X-ray", "Backtest", "Methodology"])
+
+# ---------------- profile ----------------
+with t0:
+    st.markdown("Tell the app who you are; it translates that into screen settings you can still fine-tune.")
+    a, b = st.columns(2)
+    a.select_slider("Risk tolerance", list(PRESETS), value="Moderate", key="risk")
+    b.select_slider("Investment philosophy", list(PHIL), value="Balanced", key="phil")
+    st.text_area("In your own words (optional)", key="story", height=90,
+                 placeholder="e.g. I'm saving for retirement and hate losing money, but I like buying good businesses at a discount.")
+    st.button("Apply profile", type="primary", on_click=apply_profile)
+    for n_ in s.get("notes", []):
+        st.markdown(f"- {n_}")
+    if "notes" in s:
+        st.caption("Settings applied in the sidebar. Open the Screener tab to see the result.")
+
+# ---------------- screener ----------------
+cohort = data[data.fiscal_year == year]
+picks, steps = screen(cohort, cfg)
+top = picks.head(cfg["n"])
+with t1:
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Universe", f"{steps[0][1]:,}")
+    k2.metric("Passed all filters", f"{steps[-1][1]:,}")
+    k3.metric("Median value yield", f"{top[cfg['val']].median():.1%}" if len(top) else "n/a")
+    k4.metric("Median Piotroski F", f"{top.f.median():.0f}" if len(top) else "n/a")
+    if picks.empty:
+        st.warning("No stocks pass. Loosen a safety filter or widen the sectors.")
     else:
+        l, r = st.columns(2)
+        fn = go.Figure(go.Funnel(y=[x[0] for x in steps], x=[x[1] for x in steps], marker_color=NAVY, textinfo="value"))
+        l.plotly_chart(style(fn).update_layout(title="How the filters narrow the universe"), use_container_width=True)
+        sec = top.sector.value_counts().sort_values()
+        bar = go.Figure(go.Bar(x=sec.values, y=sec.index, orientation="h", marker_color=TEAL))
+        r.plotly_chart(style(bar).update_layout(title="Selected portfolio by sector"), use_container_width=True)
+        sc = go.Figure()
+        rest = picks.iloc[cfg["n"]:]
+        sc.add_trace(go.Scatter(x=rest.value, y=rest.quality, mode="markers", name="Passed, not selected",
+                                marker=dict(color=GREY, size=6), text=rest.ticker, hovertemplate="%{text}"))
+        sc.add_trace(go.Scatter(x=top.value, y=top.quality, mode="markers+text", name="Selected", text=top.ticker,
+                                textposition="top center", marker=dict(color=TEAL, size=10)))
+        st.plotly_chart(style(sc, 420).update_layout(title="Cheap vs high quality (rank within filtered pool)",
+                        xaxis_title=f"Value rank ({s.val})", yaxis_title="Quality rank"), use_container_width=True)
+        show = top[["ticker", "company", "sector", "mktcap", cfg["val"], "gpa", "roa_avg", "z", "f", "score"]]
+        st.dataframe(show, hide_index=True, use_container_width=True, column_config={
+            "mktcap": st.column_config.NumberColumn("Mkt cap ($M)", format="%,.0f"),
+            cfg["val"]: st.column_config.NumberColumn(s.val, format="%.1f%%" if False else "%.3f"),
+            "gpa": st.column_config.NumberColumn("GP/A", format="%.2f"),
+            "roa_avg": st.column_config.NumberColumn("Avg ROA", format="%.3f"),
+            "z": st.column_config.NumberColumn("Altman Z", format="%.1f"),
+            "f": st.column_config.NumberColumn("F-score", format="%d"),
+            "score": st.column_config.ProgressColumn("Score", min_value=0, max_value=1, format="%.2f")})
+        st.download_button("Download selected stocks (CSV)", show.to_csv(index=False), f"picks_FY{year}.csv")
 
-        st.info(
-            "Configure a strategy and select Run Backtest "
-            "to generate a historical simulation."
-        )
+# ---------------- stock x-ray ----------------
+with tx:
+    st.markdown("Pick any stock and see **exactly why it was selected or rejected**, and how it ranks on each measure.")
+    names = cohort.sort_values("ticker")
+    choice = st.selectbox("Stock", names.ticker + " · " + names.company.fillna("").str[:30])
+    t = choice.split(" · ")[0]
+    row = cohort[cohort.ticker == t].iloc[0]
+    vc = cfg["val"]
+    pool = cohort[(cohort.mktcap >= cfg["mincap"]) & cohort.sector.isin(cfg["sectors"])].dropna(subset=[vc, "sta", "z", "f"])
+    pool = pool[pool[vc] > 0]
+    cut = pool.sta.quantile(1 - cfg["sta_cut"] / 100) if len(pool) else np.nan
+    ok = lambda v, cond: bool(cond) if pd.notna(v) else False
+    shown = lambda v, f: "missing" if pd.isna(v) else f.format(v)
+    checks = [
+        ("Market cap", shown(row.mktcap, "${:,.0f}M"), f"≥ ${cfg['mincap']:,}M", ok(row.mktcap, row.mktcap >= cfg["mincap"])),
+        ("Sector", row.sector, "in selected sectors", row.sector in cfg["sectors"]),
+        (f"{s.val}", shown(row[vc], "{:.3f}"), "> 0", ok(row[vc], row[vc] > 0)),
+        ("Accruals", shown(row.sta, "{:.3f}"), f"≤ {cut:.3f} (worst {cfg['sta_cut']}% cut)", ok(row.sta, row.sta <= cut)),
+        ("Altman Z", shown(row.z, "{:.2f}"), f"≥ {cfg['zmin']}", ok(row.z, row.z >= cfg["zmin"])),
+        ("Piotroski F", shown(row.f, "{:.0f}"), f"≥ {cfg['fmin']}", ok(row.f, row.f >= cfg["fmin"]))]
+    failed = next((c[0] for c in checks if not c[3]), None)
+    ranked = list(picks.ticker) if len(picks) else []
+    if failed:
+        st.error(f"{t} was rejected at: **{failed}**")
+    elif t in ranked[:cfg["n"]]:
+        st.success(f"{t} is **selected** (rank {ranked.index(t) + 1} of {cfg['n']}).")
+    else:
+        st.info(f"{t} passed every filter but ranked **#{ranked.index(t) + 1}**, outside the top {cfg['n']}.")
+    l, r = st.columns([2, 3])
+    l.dataframe(pd.DataFrame([(a, b, c_, "✅ Pass" if d_ else "❌ Fail") for a, b, c_, d_ in checks],
+                columns=["Test", "This stock", "Requirement", "Result"]), hide_index=True, use_container_width=True)
+    meas = [(s.val + " (cheapness)", vc, True), ("Gross profitability", "gpa", True), ("Avg ROA", "roa_avg", True),
+            ("Avg FCF / assets", "fcfa_avg", True), ("Piotroski F", "f", True), ("Altman Z (safety)", "z", True),
+            ("Accruals (lower = better)", "sta", False)]
+    pcts = []
+    for lab, col, hi in meas:
+        pc = cohort[col].rank(pct=True)[cohort.ticker == t].iloc[0]
+        pcts.append((lab, np.nan if pd.isna(pc) else (pc if hi else 1 - pc)))
+    pc = pd.DataFrame(pcts, columns=["m", "p"]).dropna().iloc[::-1]
+    fb = go.Figure(go.Bar(x=pc.p * 100, y=pc.m, orientation="h", marker_color=[TEAL if v >= .5 else GREY for v in pc.p]))
+    fb.add_vline(x=50, line_dash="dot", line_color=NAVY)
+    r.plotly_chart(style(fb, 330).update_layout(title=f"{t}: percentile vs all {len(cohort):,} stocks (higher = better)",
+                   xaxis=dict(range=[0, 100], title="Percentile")), use_container_width=True)
 
+# ---------------- backtest ----------------
+with t2:
+    bt = backtest(data, cfg)
+    if bt.empty:
+        st.warning("Too few periods or picks to backtest. Loosen the filters.")
+    else:
+        eq = (1 + bt).cumprod() * 100
+        eq.loc[bt.index.min() - 1] = 100
+        eq = eq.sort_index()
+        l, r = st.columns([3, 2])
+        fg = go.Figure()
+        for col, colr, dash in (("Strategy", TEAL, "solid"), ("S&P 500 (SPY)", NAVY, "dot"), ("Universe (equal-wt)", GREY, "dash")):
+            fg.add_trace(go.Scatter(x=eq.index, y=eq[col], name=col, line=dict(color=colr, width=3 if col == "Strategy" else 2, dash=dash)))
+        l.plotly_chart(style(fg).update_layout(title="Growth of 100, rebalanced once per fiscal year", xaxis=dict(dtick=1)), use_container_width=True)
+        ex = (bt.Strategy - bt["S&P 500 (SPY)"]) * 100
+        br = go.Figure(go.Bar(x=ex.index, y=ex.values, marker_color=[TEAL if v > 0 else GREY for v in ex.values]))
+        r.plotly_chart(style(br).update_layout(title="Excess return vs S&P 500 (pts)", xaxis=dict(dtick=1)), use_container_width=True)
+        m = st.columns(4)
+        m[0].metric("Cumulative return", f"{eq.Strategy.iloc[-1] / 100 - 1:.0%}")
+        m[1].metric("S&P 500 cumulative", f"{eq['S&P 500 (SPY)'].iloc[-1] / 100 - 1:.0%}")
+        m[2].metric("Avg annual excess", f"{ex.mean():+.1f} pts")
+        m[3].metric("Years beating S&P", f"{(ex > 0).sum()} of {len(ex)}")
+        st.dataframe(bt.style.format("{:.1%}"), use_container_width=True)
+        st.caption("Each fiscal-year cohort is screened with the sidebar settings using only that year's reported data, "
+                   "bought 4 months after fiscal year-end (reporting lag), and held 12 months equal-weighted. "
+                   "Yahoo provides only ~4 years of statements, so this is a handful of periods, not a statistical proof. "
+                   "No costs or taxes; current index members only (survivorship bias).")
 
-# ==================================================
-# PAGE 5 — METHODOLOGY
-# ==================================================
+        st.markdown("#### Is the result robust or a lucky setting?")
+        st.caption("Average annual excess return vs the S&P 500 across many settings. A strategy that only works in one cell is "
+                   "probably overfit; a broadly teal map is a more convincing edge (the book's robustness warning).")
+        ws, ns = [0.0, 0.25, 0.5, 0.75, 1.0], [10, 20, 30, 50]
+        grid = robust(data, cfg, ws, ns)
+        hm = go.Figure(go.Heatmap(z=grid, x=[f"{int(w * 100)}% value" for w in ws], y=[f"{n_} stocks" for n_ in ns],
+                       zmid=0, colorscale=[[0, "#9aa3b5"], [0.5, "#ffffff"], [1, TEAL]], text=np.round(grid, 1),
+                       texttemplate="%{text}", colorbar=dict(title="pts / yr")))
+        st.plotly_chart(style(hm, 330).update_layout(title="Excess return by value weight and portfolio size"), use_container_width=True)
 
-elif page == "Methodology":
-
-    st.title("Research Methodology")
-
+# ---------------- methodology ----------------
+with t3:
     st.markdown("""
-### Research objective
+### Philosophy
+*Quantitative Value* argues for removing behavioral error by following rules: **first avoid permanent loss of capital, then buy cheap, high-quality businesses.**
 
-QuantLab is a systematic equity research platform
-inspired by quantitative value investing and
-fundamental financial analysis.
+### The pipeline
+1. **Universe**: ~1,000 US large, mid and small caps (S&P 500, 400, 600 members). Financials from Yahoo Finance annual statements, saved once to a CSV.
+2. **Avoid capital loss**: drop the worst accruals (earnings not backed by cash), require a minimum Altman Z (distress), require a minimum Piotroski F (financial strength).
+3. **Cheapness**: rank on EBIT/TEV (the book's best value ratio), or choose FCF/TEV or earnings yield.
+4. **Quality**: average rank of the metrics you select: gross profitability, average ROA, average FCF/Assets, F-score.
+5. **Select**: blended score = weight × value rank + (1 − weight) × quality rank. Top *N*, equal weight.
 
-Its purpose is to make investment hypotheses
-transparent, configurable and historically testable.
-
-### Data sources
-
-- SEC EDGAR Company Facts: annual financial statements.
-- Yahoo Finance: historical prices, adjusted prices
-  and stock split information.
-- SEC CIK Mapper: company identifiers and ticker mapping.
-
-The research universe is a sampled group of relatively
-recent NYSE and NASDAQ listings, not a complete
-point-in-time historical stock universe.
-
-### Investment strategies
-
-**Quantitative Value**
-
-A textbook-inspired approach that screens for
-financial distress and high accruals, selects a cheap
-cohort using EBIT/TEV, and ranks that cohort by quality.
-
-**Pure Value**
-
-Ranks companies with positive EBIT/TEV by their
-enterprise earnings yield.
-
-**Magic Formula**
-
-Combines enterprise earnings yield and an approximate
-return-on-capital measure.
-
-**Quality**
-
-Ranks companies using gross profitability, ROA,
-operating profitability, free cash flow relative to
-assets and operating cash flow relative to assets.
-
-**Equity Value**
-
-Combines earnings yield, free cash flow yield and
-book-to-market.
-
-**Custom**
-
-Combines value, quality and safety percentile scores
-using configurable investment weights.
-
-### Factor construction
-
-Factors are ranked cross-sectionally using percentile
-scores. Missing factors receive neutral scores where
-minimum coverage requirements are satisfied.
-
-### Research workflow
-
-1. Collect annual accounting observations and historical prices.
-2. Construct dated valuation snapshots using financial statements filed before each snapshot date.
-3. Estimate market capitalization and enterprise value, then calculate valuation, profitability and financial safety factors.
-4. Apply strategy-specific eligibility rules and rank the remaining companies. Custom weights are normalized to sum to 100%.
-5. For historical simulations, select holdings at scheduled snapshots and execute using the next trading day's available closing prices. Track portfolio and benchmark values using adjusted prices.
-
-### Reading the results
-
-A high score identifies a company that fits the selected rules relative to its eligible peers. It does not establish intrinsic value or predict future returns. The coverage slider removes low-coverage candidates after ranking; the display-count slider changes only the number shown. Historical screens and backtests remain subject to the limitations below.
-
-### Backtesting assumptions
-
-The default comparison uses $100,000 initial capital, 30 target holdings, annual rebalancing, 0.1% cost per traded dollar and SPY as benchmark. Positions target equal weights at rebalancing; missing execution prices can prevent trades. Custom simulations allow different settings. The risk-free rate for risk-adjusted metrics is fixed at 2%.
-
-### Important limitations
-
-- Survivorship bias: historical membership is incomplete.
-- Delisting returns may be missing.
-- Missing holding prices are carried forward.
-- Annual share counts are estimates of monthly shares.
-- Enterprise value may omit unreported preferred equity
-  and minority interests.
-- Debt disclosures may overlap or be incomplete.
-- Financial companies are not systematically excluded.
-- SNOA and return on capital are approximations.
-- The Piotroski implementation is approximate.
-- Altman Z-score models have industry limitations.
-- Historical statements are filtered by filing date,
-  but the dataset is not fully independently audited.
-- Strategies use different eligible universes.
-- Trading costs exclude market impact and bid-ask spreads.
-- Risk-adjusted returns assume a fixed 2% risk-free rate.
-- Adjusted prices are used as total-return proxies.
-- No exact replication of published research is claimed.
-
-### Research references
-
-Wesley R. Gray and Tobias E. Carlisle —
-*Quantitative Value*.
-
-Joel Greenblatt —
-*The Little Book That Beats the Market*.
-
-Joseph Piotroski — Value investing and historical
-financial statement information.
-
-Edward Altman — Financial ratios and bankruptcy prediction.
-
----
-
-QuantLab is an educational research prototype.
-It does not provide personalized investment advice.
+### Data and honesty notes
+- Fundamentals are the latest ~4 fiscal years Yahoo exposes, so "8-year" averages from the book are shortened to 2-4 years.
+- Backtest uses a 4-month reporting lag to limit look-ahead bias, but uses today's index members (survivorship bias).
+- Accruals use (net income − CFO) / assets, a simplification of the book's balance-sheet measure.
 """)
-
-    st.caption("Developed by Duncan Giles | Finance research portfolio")
-    st.subheader("Selected Factor Definitions")
-    st.caption("These definitions describe the implemented research measures; several are approximations rather than exact textbook replications.")
-
-    definitions = [
-        ("EBIT/TEV", "Operating Income / Enterprise Value"),
-        ("Earnings Yield", "Net Income / Market Capitalization"),
-        ("FCF Yield", "Free Cash Flow / Market Capitalization"),
-        ("Gross Profitability", "Gross Profit / Total Assets"),
-        ("ROA", "Net Income / Average Assets"),
-        ("ROIC Proxy", "EBIT × 0.75 / Invested Capital"),
-        ("Sloan Accruals", "(Net Income − CFO) / Average Assets"),
-        ("SNOA Proxy", "Estimated Net Operating Assets / Assets"),
-        ("Book-to-Market", "Book Equity / Market Capitalization"),
-        ("Debt / Assets", "Interest-Bearing Debt / Assets")
-    ]
-
-    st.dataframe(
-        pd.DataFrame(
-            definitions,
-            columns=["Factor", "Definition"]
-        ).assign(Interpretation=[
-            "Higher positive yield suggests cheaper enterprise valuation.",
-            "Higher positive yield suggests cheaper equity.",
-            "Higher positive yield indicates more free cash flow per dollar of equity value.",
-            "Higher indicates greater gross profit per dollar of assets.",
-            "Higher generally indicates more profitable asset use.",
-            "Higher suggests greater operating return on invested capital.",
-            "High positive values can indicate weaker cash conversion of earnings.",
-            "High values may indicate accumulated net operating assets; proxy only.",
-            "Higher can indicate cheaper equity relative to book value.",
-            "Higher indicates greater debt relative to assets."
-        ]),
-        hide_index=True,
-        use_container_width=True
-    )
+    with st.expander("Ratio definitions"):
+        st.table(pd.DataFrame([
+            ("EBIT / TEV", "EBIT ÷ (Market cap + Debt − Cash)", "Cheapness"),
+            ("GP / A", "(Revenue − COGS) ÷ Total assets", "Profitability"),
+            ("Accruals", "(Net income − CFO) ÷ Total assets", "Earnings quality"),
+            ("Altman Z", "1.2·WC/TA + 1.4·RE/TA + 3.3·EBIT/TA + 0.6·MV/TL + Sales/TA", "Distress; above 3 is safe, below 1.8 is risky"),
+            ("Piotroski F", "9 pass/fail signals: profit, cash flow, leverage, liquidity, dilution, margin, turnover", "Strength, 0-9")],
+            columns=["Ratio", "Formula", "Reads as"]).set_index("Ratio"))
